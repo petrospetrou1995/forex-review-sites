@@ -42,6 +42,13 @@ jobs:
             site2-minimal-light/news/index.html \
             site2-minimal-light/news/headlines/index.html
           git add site1-dark-gradient/sitemap.xml site2-minimal-light/sitemap.xml
+          rc=0
+          git diff --cached --quiet --exit-code || rc=$?
+          case "$rc" in
+            0) echo "No staged headlines or sitemap changes to publish."; exit 0 ;;
+            1) ;;
+            *) exit "$rc" ;;
+          esac
           git commit -m "chore(news): refresh RSS headlines"
           git push
 
