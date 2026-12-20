@@ -425,7 +425,7 @@ function extractBetweenMarkers(html, markerStart, markerEnd) {
 }
 
 function parseExistingRssCardsSite1(middle) {
-  const blocks = String(middle || '').match(/<article class="news-card rss-news-card">[\s\S]*?<\/article>/gi) || [];
+  const blocks = String(middle || '').match(/<article class="news-card rss-news-card"(?:\s[^>]*)?>[\s\S]*?<\/article>/gi) || [];
   const items = [];
   for (const b of blocks) {
     const href = (b.match(/<a[^>]+href="([^"]+)"/i) || [])[1] || '';
@@ -460,7 +460,7 @@ function parseExistingRssCardsSite1(middle) {
 }
 
 function parseExistingRssCardsSite2(middle) {
-  const blocks = String(middle || '').match(/<div class="card card-pad rss-news-card">[\s\S]*?<\/div>/gi) || [];
+  const blocks = String(middle || '').match(/<div class="card card-pad rss-news-card"(?:\s[^>]*)?>[\s\S]*?<\/div>/gi) || [];
   const items = [];
   for (const b of blocks) {
     const href = (b.match(/<a[^>]+href="([^"]+)"/i) || [])[1] || '';
@@ -664,17 +664,27 @@ function isFresh(pubIso, maxAgeDays) {
   return ms >= cutoff;
 }
 
-async function buildLatamFocusedItems(feedUrls, limit) {
-  const all = [];
-  for (const url of feedUrls) {
-    try {
-      const xml = await fetchText(url);
-      all.push(...parseRssItems(xml));
-    } catch (e) {
-      // eslint-disable-next-line no-console
-      console.warn(`WARN: ${String(e?.message || e)} `);
-    }
+const latamFeedLoads = new Map();
+
+function loadLatamFeed(url) {
+  if (!latamFeedLoads.has(url)) {
+    const load = (async () => {
+      try {
+        const items = parseRssItems(await fetchText(url));
+        if (!items.length) console.warn(`WARN: RSS source contained no dated items: ${url}`);
+        return items;
+      } catch (e) {
+        console.warn(`WARN: ${String(e?.message || e)}`);
+        return [];
+      }
+    })();
+    latamFeedLoads.set(url, load);
   }
+  return latamFeedLoads.get(url);
+}
+
+async function buildLatamFocusedItems(feedUrls, limit) {
+  const all = (await Promise.all(feedUrls.map(loadLatamFeed))).flat();
 
   const dedup = new Map();
   for (const it of all) {
@@ -694,6 +704,7 @@ async function buildLatamFocusedItems(feedUrls, limit) {
 
 async function run() {
   const updated = [];
+  let hasFreshItems = false;
 
   // LATAM-focused: central banks, FX, and finance (with a LATAM keyword preference)
   {
@@ -705,8 +716,8 @@ async function run() {
           // Mexico (central bank indicators, FX + policy rate) — English
           'https://www.banxico.org.mx/rsscb/rss?BMXC_canal=fix&BMXC_idioma=en',
           'https://www.banxico.org.mx/rsscb/rss?BMXC_canal=tasObj&BMXC_idioma=en',
-          // LATAM-friendly FX headlines (English)
-          'https://www.fxstreet.com/rss/news',
+          // Official monetary-policy context alongside Latin American sources
+          'https://www.federalreserve.gov/feeds/press_monetary.xml',
           // Forex / finance headlines (English)
           'https://www.investing.com/rss/forex.rss',
           // Central banking decisions & policy
@@ -733,6 +744,7 @@ async function run() {
 
     const freshEn = freshCombined.filter((it) => it.lang === 'en');
     const freshEs = freshCombined.filter((it) => it.lang === 'es');
+    hasFreshItems ||= Boolean(freshEn.length || freshEs.length);
 
     if (freshEn.length || freshEs.length) {
       // Canonical storage of the RSS archive is the /news/ pages.
@@ -800,7 +812,7 @@ async function run() {
         [
           // FX / finance headlines (English)
           'https://www.investing.com/rss/forex.rss',
-          'https://www.fxstreet.com/rss/news',
+          'https://www.federalreserve.gov/feeds/press_monetary.xml',
           // Central banking decisions / macro context
           'https://www.centralbanking.com/feeds/rss/category/central-banks/monetary-policy/monetary-policy-decisions',
           // Extra Mexico macro signals (remittances / reserves) — English
@@ -828,11 +840,12 @@ async function run() {
 
     const freshEn = freshCombined.filter((it) => it.lang === 'en');
     const freshEs = freshCombined.filter((it) => it.lang === 'es');
+    hasFreshItems ||= Boolean(freshEn.length || freshEs.length);
 
     const existingMid = extractBetweenMarkers(html, '<!-- RSS_NEWS_START -->', '<!-- RSS_NEWS_END -->');
     let existing = parseExistingRssCardsSite2(existingMid);
 
-    // If feeds fail temporarily, still normalize/rebuild from existing content.
+    // Use the last published archive if the category page has no cards.
     if (!existing.length) {
       try {
         const archiveHtml = readFileRel('site2-minimal-light/news/headlines/index.html');
@@ -843,7 +856,7 @@ async function run() {
       }
     }
 
-    if (freshEn.length || freshEs.length || existing.length) {
+    if (freshEn.length || freshEs.length) {
       const existingNorm = existing.map((it) => ({ ...it, lang: guessLangFromTitle(it.title) || it.lang || inferLangFromLink(it.link) }));
       const existingEn = existingNorm.filter((it) => it.lang === 'en');
       const existingEs = existingNorm.filter((it) => it.lang === 'es');
@@ -879,11 +892,18 @@ async function run() {
     }
   }
 
-  // eslint-disable-next-line no-console
+  const sourceResults = await Promise.all(latamFeedLoads.values());
+  const usableSources = sourceResults.filter((items) => items.length).length;
+  console.log(`RSS sources with dated items: ${usableSources}/${sourceResults.length}.`);
+  if (!usableSources) {
+    throw new Error('All RSS sources failed or returned no dated items. Keeping the last published headlines.');
+  }
   if (updated.length) {
     console.log(`RSS news updated: ${updated.join(', ')}`);
+  } else if (hasFreshItems) {
+    console.log('RSS news: recent source items available; no rendered changes.');
   } else {
-    console.log('RSS news: no updates applied (feeds empty or markers missing).');
+    console.log('RSS news: no recent source items; keeping the last published headlines.');
   }
 }
 
