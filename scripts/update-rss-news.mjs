@@ -172,9 +172,9 @@ function inferLangFromLink(link) {
   return 'en';
 }
 
-function guessLangFromTitle(title) {
+function guessLangFromTitle(title, tieLanguage = 'en') {
   const t = String(title || '').trim();
-  if (!t) return 'en';
+  if (!t) return tieLanguage;
 
   // Fast/robust hints for Spanish.
   if (/[áéíóúñ¿¡]/i.test(t)) return 'es';
@@ -219,12 +219,24 @@ function guessLangFromTitle(title) {
     if (hit) enScore += score(w);
   }
 
-  // If both appear, treat strong Spanish markers as decisive.
-  if (esScore === enScore) {
-    // FXStreet Spanish URLs sometimes still include English words; fall back to punctuation/accents already handled.
-    return 'en';
-  }
+  if (esScore === enScore) return tieLanguage;
   return esScore > enScore ? 'es' : 'en';
+}
+
+function brokerProLanguage(it) {
+  // Banxico serves localized versions of the same indicators, often with numeric titles.
+  try {
+    const url = new URL(it.link);
+    if (url.hostname.replace(/^www\./, '') === 'banxico.org.mx') {
+      const locale = url.searchParams.get('locale') || url.searchParams.get('idioma');
+      if (locale === 'en') return 'en';
+      if (locale === 'es' || locale === 'sp') return 'es';
+      if (it.lang === 'en' || it.lang === 'es') return it.lang;
+    }
+  } catch {
+    // Fall back to the title and feed language.
+  }
+  return guessLangFromTitle(it.title, it.lang || inferLangFromLink(it.link));
 }
 
 function extractMetaContent(html, selector) {
@@ -493,9 +505,11 @@ function parseExistingRssCardsSite2(middle) {
   return items;
 }
 
-function mergeKeepRecent(existing, incoming, maxItems) {
+function mergeKeepRecent(existing, incoming, maxItems, preferNewest = false) {
   const map = new Map();
-  for (const it of [...incoming, ...existing]) {
+  // When enabled, incoming wins on equal timestamps but cannot replace newer archive data.
+  const candidates = preferNewest ? [...existing, ...incoming] : [...incoming, ...existing];
+  for (const it of candidates) {
     if (!it?.link || !it?.pubIso) continue;
     const lang = (it.lang || inferLangFromLink(it.link) || 'en').toLowerCase();
     const key = `${lang}|${it.link}`;
@@ -503,12 +517,13 @@ function mergeKeepRecent(existing, incoming, maxItems) {
       map.set(key, { ...it, lang });
       continue;
     }
-    // Prefer newer fields from incoming, but keep any existing report text if missing.
     const prev = map.get(key);
-    const next = { ...prev, ...it, lang };
-    if (!next.reportPurpose && prev.reportPurpose) next.reportPurpose = prev.reportPurpose;
-    if (!next.reportImpact && prev.reportImpact) next.reportImpact = prev.reportImpact;
-    if (!next.rssSummary && prev.rssSummary) next.rssSummary = prev.rssSummary;
+    const keepPrevious = preferNewest && Date.parse(prev.pubIso) > Date.parse(it.pubIso);
+    const [fallback, primary] = keepPrevious ? [it, prev] : [prev, it];
+    const next = { ...fallback, ...primary, lang };
+    if (!next.reportPurpose && fallback.reportPurpose) next.reportPurpose = fallback.reportPurpose;
+    if (!next.reportImpact && fallback.reportImpact) next.reportImpact = fallback.reportImpact;
+    if (!next.rssSummary && fallback.rssSummary) next.rssSummary = fallback.rssSummary;
     map.set(key, next);
   }
   return Array.from(map.values())
@@ -740,7 +755,7 @@ async function run() {
     const freshCombined = [
       ...freshEnRaw.map((it) => ({ ...it, lang: 'en' })),
       ...freshEsRaw.map((it) => ({ ...it, lang: 'es' })),
-    ].map((it) => ({ ...it, lang: guessLangFromTitle(it.title) || it.lang || inferLangFromLink(it.link) }));
+    ].map((it) => ({ ...it, lang: brokerProLanguage(it) }));
 
     const freshEn = freshCombined.filter((it) => it.lang === 'en');
     const freshEs = freshCombined.filter((it) => it.lang === 'es');
@@ -766,11 +781,11 @@ async function run() {
         }
       }
 
-      const existingNorm = existing.map((it) => ({ ...it, lang: guessLangFromTitle(it.title) || it.lang || inferLangFromLink(it.link) }));
+      const existingNorm = existing.map((it) => ({ ...it, lang: brokerProLanguage(it) }));
       const existingEn = existingNorm.filter((it) => it.lang === 'en');
       const existingEs = existingNorm.filter((it) => it.lang === 'es');
-      let mergedEn = mergeKeepRecent(existingEn, freshEn, 30);
-      let mergedEs = mergeKeepRecent(existingEs, freshEs, 30);
+      let mergedEn = mergeKeepRecent(existingEn, freshEn, 30, true);
+      let mergedEs = mergeKeepRecent(existingEs, freshEs, 30, true);
 
       // Enrich with short purpose/impact reports (best-effort, deterministic).
       // Keep the reports fresh and fast: enrich the most recent items only.
