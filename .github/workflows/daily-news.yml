@@ -45,6 +45,7 @@ jobs:
           git add \
             site1-dark-gradient/index.html \
             site1-dark-gradient/news/index.html \
+            site1-dark-gradient/news/headlines/index.html \
             site1-dark-gradient/news/daily/index.html \
             site2-minimal-light/news/index.html \
             site2-minimal-light/news/daily/index.html
